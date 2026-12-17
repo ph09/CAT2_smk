@@ -95,7 +95,9 @@ def write_dataframes(path, table_frames, timeout=6000, retries=12, retry_sleep=2
                 finally:
                     con.close()
             return
-        except sql.OperationalError as e:
+        except Exception as e:
+            # pandas wraps sqlite3 errors in pandas.errors.DatabaseError, so match on
+            # the message ("database is locked") rather than the exception type.
             last_err = e
             if "locked" not in str(e).lower() or attempt + 1 >= retries:
                 raise

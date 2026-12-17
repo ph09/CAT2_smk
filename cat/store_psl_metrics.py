@@ -108,13 +108,16 @@ def main() -> None:
     ids = sorted(set(ids))
 
     # Multiple Snakemake jobs used to hit the same genome DB in parallel → "database is locked".
-    # Use a long busy timeout, WAL, and retries; Snakefile also serializes these rules per genome.
+    # Use a long busy timeout and retries; Snakefile also serializes these rules per genome.
+    # Do NOT use WAL: the genome DB is written from the head node and from Slurm jobs on
+    # other hosts over a shared filesystem, and WAL only works when every connection is
+    # on the same host. WAL here silently lost whole tables (TransMapEvaluation etc.).
     max_attempts = 12
     for attempt in range(max_attempts):
         con = None
         try:
             con = sqlite3.connect(str(db_path), timeout=120.0)
-            con.execute("PRAGMA journal_mode=WAL")
+            con.execute("PRAGMA journal_mode=DELETE")
             cur = con.cursor()
 
             cur.execute("DROP TABLE IF EXISTS _tmp_aln_ids")

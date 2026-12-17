@@ -32,6 +32,8 @@ dependencies:
   - snakemake >=9.0
   # Bioinformatics tools
   - augustus
+  # Optional: only needed when liftoff: true (same-species annotation lifts)
+  - liftoff >=1.6.3
   - stringtie
   - minimap2
   - diamond

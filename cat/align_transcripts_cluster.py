@@ -41,6 +41,12 @@ _HEAVY_SEQ_BP = 40_000
 # Parasail is single-threaded; a 110 kb global alignment can take ~9–12 h.
 _HEAVY_MEM_GB = 64
 _HEAVY_WALLTIME = "12:00:00"
+# First attempt for heavy chunks. Measured over 11,225 heavy tasks (HPRC
+# release 2, Dec 2026): peak RSS 44.7G, runtime at most 2 min. A 64G/12h
+# request waits hours for a slot on a busy cluster; tasks that fail here
+# (OOM or timeout) are retried below at _HEAVY_MEM_GB/_HEAVY_WALLTIME.
+_HEAVY_FIRST_MEM_GB = 48
+_HEAVY_FIRST_WALLTIME = "02:00:00"
 
 
 def chunk_transcripts(seq_list, chunk_size=500):
@@ -316,7 +322,7 @@ def run_cluster_alignment_pipeline(args):
     }
 
     for tx_mode in ['transMap', 'transMap_pairwise', 'augTM', 'augTM_pairwise',
-                    'augTMR', 'augTMR_pairwise', 'augMP', 'txTM']:
+                    'augTMR', 'augTMR_pairwise', 'augMP', 'txTM', 'liftoff']:
         if tx_mode not in transcript_modes:
             continue
 
@@ -407,7 +413,7 @@ def run_cluster_alignment_pipeline(args):
             # then burns the whole 12h controller timeout. Split heavy singletons
             # onto their own 12h/64G array so the other chunks can run in parallel.
             if n_heavy:
-                heavy_mem = max(int(args.memory), _HEAVY_MEM_GB)
+                heavy_mem = max(int(args.memory), _HEAVY_FIRST_MEM_GB)
                 heavy_name = f"align_{tx_mode}_{aln_mode}_heavy"
                 jid = _submit_chunk_array(
                     scheduler, work_dir, body,
@@ -415,7 +421,7 @@ def run_cluster_alignment_pipeline(args):
                     array=(1, n_heavy),
                     cpus=cpus,
                     mem_gb=heavy_mem,
-                    walltime=_HEAVY_WALLTIME,
+                    walltime=_HEAVY_FIRST_WALLTIME,
                     max_jobs=args.max_jobs,
                     partition=args.partition,
                 )

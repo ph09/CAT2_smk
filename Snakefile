@@ -119,6 +119,12 @@ def validate_config():
                     f"ancestor_modes contains unsupported mode '{m}' "
                     "(allowed: transMap, transMap_pairwise, txTM, augMP, miniprot)"
                 )
+            if m == "transMap_pairwise" and not config.get("transmap_pairwise", True):
+                warnings.append(
+                    "ancestor_modes lists 'transMap_pairwise' but "
+                    "transmap_pairwise: false — pairwise will be skipped for "
+                    "ancestors as well"
+                )
         if "augMP" in ancestor_modes or "miniprot" in ancestor_modes:
             if not config.get("augustus", False):
                 errors.append(
@@ -214,6 +220,15 @@ if not PROTEIN_FASTA:
 # re-running miniprot for -- every other genome.
 _PROTEIN_FASTA_BY_GENOME = config.get("protein_fasta_by_genome") or {}
 
+# transMapPslToGenePred gap-fills target gaps up to 80 bp (50 coding) to absorb
+# indels, which also fuses real short source introns. Re-open those that sit
+# exactly on a source exon junction (cat/restore_source_introns.py).
+def restore_introns_cmd(src_psl, mapped_psl, gp):
+    if not cfg_bool(config.get("restore_source_introns", True)):
+        return ""
+    return (f"python -m cat.restore_source_introns --src-psl {src_psl} --mapped-psl {mapped_psl} "
+            f"--gp {gp} --min-intron {config.get('restore_source_introns_min_intron', 30)}")
+
 
 def protein_fasta_for(genome):
     return _PROTEIN_FASTA_BY_GENOME.get(genome, PROTEIN_FASTA)
@@ -231,25 +246,44 @@ def close_taxids_for(genome):
     return ",".join(str(x) for x in (t if isinstance(t, (list, tuple)) else str(t).split(",")))
 
 # Pipeline modes and constraints
-VALID_MODES = ["transMap", "transMap_pairwise", "augTM", "augTMR", "augTM_pairwise", "augTMR_pairwise", "augMP", "miniprot", "txTM", "augPB", "strg"]
-VALID_ALIGNMENT_MODES = ["transMap", "transMap_pairwise", "augTM", "augTMR", "augTM_pairwise", "augTMR_pairwise", "augMP", "txTM"]
+VALID_MODES = ["transMap", "transMap_pairwise", "augTM", "augTMR", "augTM_pairwise", "augTMR_pairwise", "augMP", "miniprot", "txTM", "liftoff", "augPB", "strg"]
+VALID_ALIGNMENT_MODES = ["transMap", "transMap_pairwise", "augTM", "augTMR", "augTM_pairwise", "augTMR_pairwise", "augMP", "txTM", "liftoff"]
 
-# Active alignment modes (filtered based on config)
-ACTIVE_ALIGNMENT_MODES = ["transMap", "transMap_pairwise"]  # transMap and transMap_pairwise are always active
+# Active alignment modes (filtered based on config).
+# transMap is always on; the BAM/minimap2-based pairwise path (transMap_pairwise
+# and its Augustus refinements) is gated by `transmap_pairwise` (default true).
+# Set that to false for highly diverged targets where pairwise chaining fails or
+# is not useful — the DAG then skips minimap2_bam → bam_to_chain →
+# transmap_pairwise_* → augTM/TMR_pairwise entirely.
+#
+# liftoff (external UCSC Liftoff) is OFF by default. Enable only when lifting
+# annotations between assemblies of the *same species* (haplotypes / near-
+# identical genomes). It is not a substitute for cross-species projection
+# (use transMap / txTM / augMP for that).
+TRANSMAP_PAIRWISE = bool(config.get("transmap_pairwise", True))
+LIFTOFF = bool(config.get("liftoff", False))
+ACTIVE_ALIGNMENT_MODES = ["transMap"]
+if TRANSMAP_PAIRWISE:
+    ACTIVE_ALIGNMENT_MODES.append("transMap_pairwise")
 if config.get("augustus", False):
     ACTIVE_ALIGNMENT_MODES.append("augTM")
-    ACTIVE_ALIGNMENT_MODES.append("augTM_pairwise")
+    if TRANSMAP_PAIRWISE:
+        ACTIVE_ALIGNMENT_MODES.append("augTM_pairwise")
     if RNASEQ_GENOMES:
         ACTIVE_ALIGNMENT_MODES.append("augTMR")
-        ACTIVE_ALIGNMENT_MODES.append("augTMR_pairwise")
+        if TRANSMAP_PAIRWISE:
+            ACTIVE_ALIGNMENT_MODES.append("augTMR_pairwise")
     ACTIVE_ALIGNMENT_MODES.append("augMP")  # Augustus MP mode
 if config.get("txTM", False):
     ACTIVE_ALIGNMENT_MODES.append("txTM")
+if LIFTOFF:
+    ACTIVE_ALIGNMENT_MODES.append("liftoff")
 
 # Ancestor genome annotation (internal Cactus HAL nodes).
 # Alignment-only plus miniprot/augMP (no RNA-seq / Augustus PB / StringTie).
-ANCESTOR_MODES_DEFAULT = ["transMap", "transMap_pairwise", "txTM", "augMP", "miniprot"]
 VALID_ANCESTOR_MODES = ["transMap", "transMap_pairwise", "txTM", "augMP", "miniprot"]
+ANCESTOR_MODES_DEFAULT = [m for m in VALID_ANCESTOR_MODES
+                          if TRANSMAP_PAIRWISE or m != "transMap_pairwise"]
 
 def _genome_wc(genomes):
     return "|".join(genomes) if genomes else "never_match"
@@ -265,7 +299,12 @@ def _resolve_ancestor_genomes():
     return list(extract_ancestor_genomes(config["hal"], target_set))
 
 ANCESTOR_GENOMES = _resolve_ancestor_genomes()
-ANCESTOR_MODES = config.get("ancestor_modes", ANCESTOR_MODES_DEFAULT)
+ANCESTOR_MODES = list(config.get("ancestor_modes", ANCESTOR_MODES_DEFAULT))
+# Honour the global pairwise toggle for ancestors too (the BAM chain path is
+# shared). Explicit ancestor_modes entries are dropped rather than erroring so a
+# copied config with pairwise modes still works after flipping the switch.
+if not TRANSMAP_PAIRWISE:
+    ANCESTOR_MODES = [m for m in ANCESTOR_MODES if m != "transMap_pairwise"]
 if ANCESTOR_GENOMES:
     invalid = [m for m in ANCESTOR_MODES if m not in VALID_ANCESTOR_MODES]
     if invalid:
@@ -286,6 +325,7 @@ ANCESTOR_ALIGNMENT_MODES = [m for m in ANCESTOR_MODES if m in VALID_ALIGNMENT_MO
 ALL_ALIGNMENT_MODES = list(dict.fromkeys(ACTIVE_ALIGNMENT_MODES + ANCESTOR_ALIGNMENT_MODES))
 TXTM_GENOMES = ([g for g in TARGET_GENOMES if config.get("txTM", False)] +
                 [g for g in ANCESTOR_GENOMES if "txTM" in ANCESTOR_MODES])
+LIFTOFF_GENOMES = TARGET_GENOMES if LIFTOFF else []
 # miniprot / augMP: every Augustus leaf, plus ancestors when augMP is requested.
 AUGMP_GENOMES = list(AUGUSTUS_GENOMES)
 if ANCESTOR_GENOMES and ("augMP" in ANCESTOR_MODES or "miniprot" in ANCESTOR_MODES):
@@ -294,6 +334,7 @@ if ANCESTOR_GENOMES and ("augMP" in ANCESTOR_MODES or "miniprot" in ANCESTOR_MOD
             AUGMP_GENOMES.append(g)
 ANNOTATION_GENOME_WC = _genome_wc(ANNOTATION_GENOMES)
 TXTM_GENOME_WC = _genome_wc(TXTM_GENOMES)
+LIFTOFF_GENOME_WC = _genome_wc(LIFTOFF_GENOMES)
 # Per-mode genome wildcard patterns (reused across the Augustus rules).
 AUGUSTUS_GENOME_WC = _genome_wc(AUGUSTUS_GENOMES)
 AUGMP_GENOME_WC = _genome_wc(AUGMP_GENOMES)
@@ -357,6 +398,7 @@ def mode_gp_paths(genome, work_dir=None):
         'augMP':              f"{wd}/augustus/{genome}_augMP.gp",
         'miniprot':           f"{wd}/miniprot/{genome}_miniprot_consensus.gp",
         'txTM':               f"{wd}/txTM/{genome}_txTM.gp",
+        'liftoff':            f"{wd}/liftoff/{genome}_liftoff.gp",
         'augPB':              f"{wd}/augustus_pb/{genome}_augPB.gp",
         'strg':               f"{wd}/stringtie/{genome}_strg.gp",
     }
@@ -380,6 +422,7 @@ def get_gp_path_for_mode(mode, genome):
         'augMP': WORK_DIR / f"augustus/{genome}_augMP.gp",
         'miniprot': WORK_DIR / f"miniprot/{genome}_miniprot_consensus.gp",
         'txTM': WORK_DIR / f"txTM/{genome}_txTM.gp",
+        'liftoff': WORK_DIR / f"liftoff/{genome}_liftoff.gp",
         'augPB': WORK_DIR / f"augustus_pb/{genome}_augPB.gp",
         'strg': WORK_DIR / f"stringtie/{genome}_strg.gp"
     }
@@ -445,6 +488,8 @@ _RULE_DEFAULTS = {
                                  "minisplice_time": "01:00:00", "minisplice_max_concurrent": 25,
                                  "minisplice_max_array_tasks": 80},
     "run_txTM":                  {"mem": "128G", "cpus": 64,  "time": "04:00:00", "timeout_hours": 12},
+    "run_liftoff":            {"mem": "128G", "cpus": 64,  "time": "06:00:00", "timeout_hours": 8},
+    "liftoff_process_outputs": {"mem": "8G", "cpus": 2, "time": "02:00:00"},
     "stringtie_merge":           {"mem": "16G",  "cpus": 8,   "time": "04:00:00", "timeout_hours": 6},
     "stringtie_sort":            {"mem": "64G",  "cpus": 16,  "time": "06:00:00", "timeout_hours": 8},
     "stringtie_run":             {"mem": "64G",  "cpus": 16,  "time": "12:00:00", "timeout_hours": 14},
@@ -508,6 +553,8 @@ _LOCAL_DEFAULTS = {
     "run_miniprot":            {"threads": 64,  "mem_gb": 128, "time_h": 4,
                                  "minisplice_parallel": True, "minisplice_cpus": 4, "minisplice_max_jobs": 8},
     "run_txTM":             {"threads": 64,  "mem_gb": 128, "time_h": 8},
+    "run_liftoff":          {"threads": 64,  "mem_gb": 128, "time_h": 8},
+    "liftoff_process_outputs": {"threads": 2, "mem_gb": 8, "time_h": 2},
     "stringtie_merge":         {"threads": 8,   "mem_gb": 16,  "time_h": 4},
     "stringtie_sort":          {"threads": 16,  "mem_gb": 64,  "time_h": 6},
     "stringtie_run":           {"threads": 16,  "mem_gb": 64,  "time_h": 12},
@@ -1179,6 +1226,10 @@ def wait_for_outputs(paths, log_handle=None, timeout_s=300, interval_s=10, min_b
     ]
 
 
+# Longest a submitted job may sit in the queue before the controller gives up.
+MAX_QUEUE_WAIT_S = 72 * 3600
+
+
 def run_or_submit(script_body, job_script_path, outputs_to_check,
                   log_handle, rule_name, max_wait_s=14400, check_interval_s=30):
     """Write a job script and run it via the active backend.
@@ -1195,8 +1246,22 @@ def run_or_submit(script_body, job_script_path, outputs_to_check,
             _log_write(log_handle, msg)
             raise RuntimeError(msg) from exc
         _log_write(log_handle, f"Submitted: {SCHEDULER.name} job {job_id}")
+        # elapsed counts only time the job is running (or of unknown state):
+        # on a busy cluster a job can queue longer than max_wait_s, and the
+        # controller must not give up on a job that has not started.
         elapsed = 0
+        queued_s = 0
         while elapsed < max_wait_s:
+            if SCHEDULER.job_running(job_id) is False:
+                if queued_s >= MAX_QUEUE_WAIT_S:
+                    SCHEDULER.cancel(job_id)
+                    msg = (f"[{rule_name}] job {job_id} still queued after "
+                           f"{queued_s // 3600}h; cancelled")
+                    _log_write(log_handle, msg)
+                    raise RuntimeError(msg)
+                _t.sleep(check_interval_s)
+                queued_s += check_interval_s
+                continue
             if not SCHEDULER.job_present(job_id):
                 # squeue can drop a job a few seconds before sacct is final.
                 _t.sleep(5)
@@ -1263,7 +1328,7 @@ def run_or_submit(script_body, job_script_path, outputs_to_check,
 # concurrency is gated by threads: / mem_gb: in each rule's resources block.
 localrules: setup_pipeline_directories, build_db, prepare_genome_files, \
     build_miniprot_index, normalize_reference_gff3, prepare_reference_files, transmap_map_psl, run_miniprot, run_transcript_map, \
-    run_chaining_per_genome, transmap_unfiltered_gtf, minimap2_bam, \
+    run_liftoff, run_chaining_per_genome, transmap_unfiltered_gtf, minimap2_bam, \
     bam_to_chain, transmap_pairwise_map_psl, augustus_run_tm_and_tmr, \
     augustus_run_tm_only, augustus_run_tm_pairwise_and_tmr_pairwise, \
     augustus_run_tm_pairwise_only, run_augustus_pb, \
@@ -1286,7 +1351,7 @@ rule setup_pipeline_directories:
         # Define directory structure
         directories = [
             "genome_files", "reference", "hints_database", "chaining",
-            "miniprot", "stringtie", "txTM", "transMap", "augustus",
+            "miniprot", "stringtie", "txTM", "liftoff", "transMap", "augustus",
             "augustus_pb", "databases", "transcript_alignment", 
             "consensus_gene_set", "chaining_bam", "transMap_pairwise",
             "plots"
@@ -1296,7 +1361,8 @@ rule setup_pipeline_directories:
             "prepare_genome_files", "prepare_reference_files", "generate_hints",
             "build_db", "chaining", "stringtie_merge", "stringtie_sort", 
             "stringtie_run",
-            "miniprot", "txTM", "transcript_map", "transmap_map",
+            "miniprot", "txTM", "liftoff", "liftoff_process", "transcript_map",
+            "transmap_map",
             "transmap_filter", "transmap_evaluate", "transmap_gtf",
             "augustus_extract_coding_gp", "augustus_run", "augustus_convert",
             "augustus_pb", "find_denovo_parents", "fix_augmp_gene_names",
@@ -1600,13 +1666,12 @@ genePredToFakePsl -chromSize={input.ref_sizes} noDB {output.gp} {output.psl} /de
 # Create annotation database from (possibly augmented) GP + gp_attrs
 python3 - <<EOF 2>> {log[0]}
 from tools.sqlInterface import Annotation
-from tools.sqlite import ExclusiveSqlConnection
+from tools.sqlite import write_dataframes
 from tools.gff3 import parse_gff3
 
 df = parse_gff3("{output.attrs}", "{output.gp}")
 table = Annotation.__tablename__
-with ExclusiveSqlConnection("{output.db}") as engine:
-    df.to_sql(table, engine, if_exists="replace", index=True)
+write_dataframes("{output.db}", [(table, df)])
 EOF
 
 # Create completion marker to signal database is ready
@@ -1689,6 +1754,7 @@ sort --parallel={job_cpus('transmap_map_psl', threads)} -k10,10 > {output.tm_psl
 # Convert the raw PSL to GenePred
 transMapPslToGenePred -nonCodingGapFillMax=80 -codingGapFillMax=50 \\
     {input.ref_gp} {output.tm_psl} {output.tm_gp} 2>> {log[0]}
+{restore_introns_cmd(input.ref_psl, output.tm_psl, output.tm_gp)} 2>> {log[0]}
 
 # Log completion
 echo "Completed transMap PSL mapping for: {genome}"
@@ -1708,6 +1774,10 @@ echo "End time: $(date)"
 
 rule transmap_filter:
     input:
+        # Wait for init_target_genome_database: it (re)creates this DB file, and Snakemake
+        # deletes a job's output before running it, so a write made earlier is lost.
+        # ancient(): the DB is a shared mutable container; its mtime is not a rerun trigger.
+        genome_db=ancient(f"{config['work_dir']}/databases/{{genome}}.db"),
         tm_psl=f"{config['work_dir']}/transMap/{{genome}}.psl",
         tm_gp=f"{config['work_dir']}/transMap/{{genome}}.gp",
         ref_psl=f"{config['work_dir']}/reference/{config['ref_genome']}.psl",
@@ -1722,6 +1792,7 @@ rule transmap_filter:
         genome = ANNOTATION_GENOME_WC
     params:
         db_path=f"{config['work_dir']}/databases/{{genome}}.db",
+        restore_introns=lambda wc, input, output: restore_introns_cmd(input.ref_psl, output.filtered_psl, output.filtered_gp),
         # Honour input.yaml's `global_near_best` as a fallback (historical key name).
         global_near_best=rcfg("tm_global_near_best", config.get("global_near_best", 0.1)),
         filter_overlapping_genes="--filter-overlapping-genes" if cfg_bool(rcfg("tm_filter_overlapping", True)) else "",
@@ -1761,15 +1832,15 @@ rule transmap_filter:
         python3 - <<PY
 import pandas as pd
 from tools.sqlInterface import TmFilterEval
-from tools.sqlite import ExclusiveSqlConnection
+from tools.sqlite import write_dataframes
 table = TmFilterEval.__tablename__
 genome_db="{params.db_path}"
 res_df = pd.read_pickle("{output.resolved_df}")
-with ExclusiveSqlConnection(genome_db) as engine:
-    res_df.to_sql(table, engine, if_exists="replace")
+write_dataframes(genome_db, [(table, res_df)])
 PY
 
         transMapPslToGenePred -nonCodingGapFillMax=80 -codingGapFillMax=50 {input.annotation_gp} {output.filtered_psl} {output.filtered_gp}
+        {params.restore_introns}
         """
 
 rule transmap_evaluate:
@@ -1778,6 +1849,10 @@ rule transmap_evaluate:
     and loads the results into the genome database.
     """
     input:
+        # Wait for init_target_genome_database: it (re)creates this DB file, and Snakemake
+        # deletes a job's output before running it, so a write made earlier is lost.
+        # ancient(): the DB is a shared mutable container; its mtime is not a rerun trigger.
+        genome_db=ancient(f"{config['work_dir']}/databases/{{genome}}.db"),
         filtered_psl=f"{config['work_dir']}/transMap/{{genome}}_filtered.psl",
         filtered_gp=f"{config['work_dir']}/transMap/{{genome}}_filtered.gp",
         ref_psl=f"{config['work_dir']}/reference/{config['ref_genome']}.psl",
@@ -1812,12 +1887,11 @@ rule transmap_evaluate:
         python3 - <<PY
 import pandas as pd
 from tools.sqlInterface import TmEval
-from tools.sqlite import ExclusiveSqlConnection
+from tools.sqlite import write_dataframes
 table = TmEval.__tablename__
 genome_db="{params.db_path}"
 res_df = pd.read_pickle("{output.resolved_df}")
-with ExclusiveSqlConnection(genome_db) as engine:
-    res_df.to_sql(table, engine, if_exists="replace", index=True)
+write_dataframes(genome_db, [(table, res_df)])
 PY
         """
 
@@ -2096,6 +2170,7 @@ sort --parallel={job_cpus('transmap_pairwise_map_psl', threads)} -k10,10 > {outp
 # Convert the raw PSL to GenePred
 transMapPslToGenePred -nonCodingGapFillMax=80 -codingGapFillMax=50 \\
     {input.ref_gp} {output.tm_psl} {output.tm_gp} 2>> {log[0]}
+{restore_introns_cmd(input.ref_psl, output.tm_psl, output.tm_gp)} 2>> {log[0]}
 
 echo "Completed transMap BAM-based PSL mapping for: {genome}"
 echo "End time: $(date)"
@@ -2153,6 +2228,10 @@ rule transmap_pairwise_filter:
     as the standard transMap filtering.
     """
     input:
+        # Wait for init_target_genome_database: it (re)creates this DB file, and Snakemake
+        # deletes a job's output before running it, so a write made earlier is lost.
+        # ancient(): the DB is a shared mutable container; its mtime is not a rerun trigger.
+        genome_db=ancient(f"{config['work_dir']}/databases/{{genome}}.db"),
         tm_psl=f"{config['work_dir']}/transMap_pairwise/{{genome}}.psl",
         tm_gp=f"{config['work_dir']}/transMap_pairwise/{{genome}}.gp",
         ref_psl=f"{config['work_dir']}/reference/{config['ref_genome']}.psl",
@@ -2167,6 +2246,7 @@ rule transmap_pairwise_filter:
         genome = ANNOTATION_GENOME_WC
     params:
         db_path=f"{config['work_dir']}/databases/{{genome}}.db",
+        restore_introns=lambda wc, input, output: restore_introns_cmd(input.ref_psl, output.filtered_psl, output.filtered_gp),
         global_near_best=config.get("tm_global_near_best", 0.1),
         filter_overlapping_genes="--filter-overlapping-genes" if cfg_bool(config.get("tm_filter_overlapping", True)) else "",
         overlapping_ignore_bases=config.get("tm_overlapping_ignore_bases", 0),
@@ -2196,17 +2276,17 @@ rule transmap_pairwise_filter:
         
         # Recalculate GenePred after filtering
         transMapPslToGenePred -nonCodingGapFillMax=80 -codingGapFillMax=50 {input.annotation_gp} {output.filtered_psl} {output.filtered_gp}
+        {params.restore_introns}
         
         # Store resolved dataframe in database
         python3 - <<PY
 import pandas as pd
 from tools.sqlInterface import TmPwFilterEval
-from tools.sqlite import ExclusiveSqlConnection
+from tools.sqlite import write_dataframes
 table = TmPwFilterEval.__tablename__
 genome_db="{params.db_path}"
 res_df = pd.read_pickle("{output.resolved_df}")
-with ExclusiveSqlConnection(genome_db) as engine:
-    res_df.to_sql(table, engine, if_exists="replace", index=True)
+write_dataframes(genome_db, [(table, res_df)])
 PY
         """
 
@@ -2972,6 +3052,151 @@ python -m cat.transcript_map_runner \\
                 "run_txTM",
                 max_wait_s=timeout_s("run_txTM"),
             )
+
+
+rule liftoff_reference_db:
+    """
+    gffutils database of the reference GFF3 for Liftoff (-db). Only built when
+    liftoff: true; reference prep itself streams the GFF3 and needs no DB.
+    """
+    input:
+        gff3=REF_ANNOTATION
+    output:
+        gff3_db=f"{config['work_dir']}/reference/{config['ref_genome']}.gff3_db"
+    log:
+        f"{config['work_dir']}/logs/liftoff/{config['ref_genome']}_gff3_db.log"
+    resources:
+        mem_gb=16, time_h=2,
+        job_id=lambda wildcards, attempt: f"liftoff-ref-db-{attempt}"
+    shell:
+        "python3 -c 'import gffutils, sys; "
+        "gffutils.create_db(sys.argv[1], sys.argv[2], merge_strategy=\"create_unique\", force=True)' "
+        "{input.gff3} {output.gff3_db}.tmp > {log} 2>&1 && mv {output.gff3_db}.tmp {output.gff3_db}"
+
+
+rule run_liftoff:
+    """
+    Lift reference annotations onto a target genome with Liftoff.
+
+    Only enable via ``liftoff: true`` when the target is another assembly of the
+    *same species* (haplotypes / near-identical genomes). Cross-species work
+    should use transMap / txTM / augMP instead.
+
+    Tunables (optional config keys):
+      liftoff_sc: sequence-identity cutoff (default 0.85)
+    """
+    input:
+        gff3_db=f"{config['work_dir']}/reference/{config['ref_genome']}.gff3_db",
+        target_fasta=f"{config['work_dir']}/genome_files/{{genome}}.fa",
+        ref_fasta=f"{config['work_dir']}/genome_files/{config['ref_genome']}.fa",
+    output:
+        gff3=f"{config['work_dir']}/liftoff/{{genome}}_liftoff.gff3",
+        unmapped=f"{config['work_dir']}/liftoff/{{genome}}_unmapped_features.txt",
+        intermediate_dir=directory(f"{config['work_dir']}/liftoff/{{genome}}_intermediate_files"),
+    wildcard_constraints:
+        genome = LIFTOFF_GENOME_WC
+    log:
+        f"{config['work_dir']}/logs/liftoff/{{genome}}.log"
+    threads: 1 if IS_CLUSTER else get_local_res("run_liftoff", "threads")
+    resources:
+        mem_gb=1 if IS_CLUSTER else get_local_res("run_liftoff", "mem_gb"),
+        time_h=1 if IS_CLUSTER else get_local_res("run_liftoff", "time_h"),
+        job_id=lambda wildcards, attempt: f"liftoff-submit-{wildcards.genome}-{attempt}"
+    run:
+        import os
+        from pathlib import Path
+
+        work_dir = config["work_dir"]
+        genome = wildcards.genome
+        Path(f"{work_dir}/liftoff").mkdir(parents=True, exist_ok=True)
+        job_script = f"{work_dir}/liftoff/{genome}_liftoff_job.sh"
+        cpus = job_cpus("run_liftoff", threads)
+        liftoff_sc = config.get("liftoff_sc", 0.85)
+
+        script_content = build_sbatch_header(
+            "run_liftoff",
+            f"liftoff-{genome}",
+            f"{work_dir}/logs/liftoff/{genome}_slurm.out",
+            f"{work_dir}/logs/liftoff/{genome}_slurm.err",
+        ) + f"""
+echo "Starting Liftoff for: {genome}"
+echo "Job ID: ${{SLURM_JOB_ID:-local}}"
+echo "Start time: $(date)"
+command -v liftoff >/dev/null 2>&1 || {{
+    echo "ERROR: liftoff not on PATH. Install via conda (environment.yaml) or disable liftoff: false." >&2
+    exit 1
+}}
+mkdir -p {work_dir}/liftoff/{genome}_intermediate_files
+liftoff -p {cpus} \\
+        -sc {liftoff_sc} \\
+        -copies \\
+        -db {input.gff3_db} \\
+        -polish \\
+        -dir {work_dir}/liftoff/{genome}_intermediate_files \\
+        -u {output.unmapped} \\
+        {input.target_fasta} \\
+        {input.ref_fasta} \\
+        -o {output.gff3}
+echo "Completed Liftoff for: {genome}"
+echo "End time: $(date)"
+"""
+
+        with open(log[0], "a") as log_file:
+            log_file.write(f"Submitting Liftoff job for {genome}...\n")
+            run_or_submit(
+                script_content,
+                job_script,
+                [output.gff3, output.unmapped],
+                log_file,
+                "run_liftoff",
+                max_wait_s=timeout_s("run_liftoff"),
+            )
+            # Validate GFF3 header after the job finishes.
+            with open(output.gff3, "rb") as fh:
+                head = fh.read(2048).decode("utf-8", errors="ignore")
+            if "##gff-version 3" not in head.lower():
+                raise RuntimeError(
+                    f"Liftoff GFF3 for {genome} missing '##gff-version 3' header"
+                )
+
+
+rule liftoff_process_outputs:
+    """
+    Convert Liftoff GFF3 to GenePred / GTF / attrs (same shape as other modes).
+    """
+    input:
+        gff3=f"{config['work_dir']}/liftoff/{{genome}}_liftoff.gff3",
+    output:
+        gp=f"{config['work_dir']}/liftoff/{{genome}}_liftoff.gp",
+        gtf=f"{config['work_dir']}/liftoff/{{genome}}_liftoff.gtf",
+        attrs=f"{config['work_dir']}/liftoff/{{genome}}_liftoff.gp_attrs",
+        dups=f"{config['work_dir']}/liftoff/{{genome}}_liftoff.duplicates.txt",
+    wildcard_constraints:
+        genome = LIFTOFF_GENOME_WC
+    log:
+        f"{config['work_dir']}/logs/liftoff_process/{{genome}}.log"
+    threads: 1 if IS_CLUSTER else get_local_res("liftoff_process_outputs", "threads")
+    resources:
+        mem_gb=1 if IS_CLUSTER else get_local_res("liftoff_process_outputs", "mem_gb"),
+        time_h=1 if IS_CLUSTER else get_local_res("liftoff_process_outputs", "time_h"),
+        job_id=lambda wildcards, attempt: f"liftoff-proc-{wildcards.genome}-{attempt}"
+    shell:
+        r"""
+        set -euo pipefail
+        fixed_gff3={input.gff3}.fixed
+        if python cat/fix_gff3_escape.py {input.gff3} "$fixed_gff3" >> {log} 2>&1 && [ -s "$fixed_gff3" ]; then
+            gff3_file=$fixed_gff3
+        else
+            echo "Warning: escape fixing failed or empty; using original GFF3" >> {log}
+            gff3_file={input.gff3}
+        fi
+        gff3ToGenePred -warnAndContinue -refseqHacks \
+            -rnaNameAttr=transcript_id -geneNameAttr=gene_id \
+            -attrsOut={output.attrs} "$gff3_file" {output.gp} >> {log} 2>&1
+        cut -f1 {output.gp} | sort | uniq -d > {output.dups} 2>> {log} || true
+        gffread "$gff3_file" -T -o {output.gtf} 2>> {log}
+        rm -f "$fixed_gff3"
+        """
 
 
 rule augustus_extract_coding_gp:
@@ -3745,6 +3970,10 @@ rule find_denovo_parents:
     by comparing them to TransMap projections.
     """
     input:
+        # Wait for init_target_genome_database: it (re)creates this DB file, and Snakemake
+        # deletes a job's output before running it, so a write made earlier is lost.
+        # ancient(): the DB is a shared mutable container; its mtime is not a rerun trigger.
+        genome_db=ancient(f"{config['work_dir']}/databases/{{genome}}.db"),
         denovo_gp=get_denovo_gp,
         filtered_tm_gp=f"{config['work_dir']}/transMap/{{genome}}_filtered.gp",
         unfiltered_tm_gp=f"{config['work_dir']}/transMap/{{genome}}.gp",
@@ -3809,17 +4038,23 @@ def get_active_modes_for_wildcards(wildcards):
             modes = [m for m in modes if m != "miniprot"]
         return modes
 
-    modes = ['transMap', 'transMap_pairwise'] # transMap and transMap_pairwise are always active for target genomes
+    modes = ['transMap']
+    if TRANSMAP_PAIRWISE:
+        modes.append('transMap_pairwise')
 
     # Add modes based on the main config flags
     if config.get("txTM", False):
         modes.append('txTM')
+    if LIFTOFF:
+        modes.append('liftoff')
     if config.get("augustus", False):
         modes.append('augTM')
-        modes.append('augTM_pairwise')
+        if TRANSMAP_PAIRWISE:
+            modes.append('augTM_pairwise')
         if genome in config.get("rnaseq_genomes", []):
             modes.append('augTMR')
-            modes.append('augTMR_pairwise')
+            if TRANSMAP_PAIRWISE:
+                modes.append('augTMR_pairwise')
         modes.append('augMP')
         if rcfg("consensus_miniprot", True) and genome in AUGMP_GENOMES:
             modes.append('miniprot')
@@ -4096,20 +4331,20 @@ def get_consensus_inputs(wildcards):
         'ref_gp': f"{work_dir}/reference/{config['ref_genome']}.gp",
         'tm_eval_done': f"{work_dir}/databases/{genome}.tm_eval.done",
         'eval_done': f"{work_dir}/logs/{genome}_evaluation.done",
-        # Pairwise map + filter must finish before consensus. Use the span-capped
-        # unfiltered GP (not _filtered.gp: overlapping-gene filter drops paralogs).
-        'transmap_pairwise_gp': f"{work_dir}/transMap_pairwise/{genome}_span_capped.gp",
-        'transmap_pairwise_filtered': f"{work_dir}/transMap_pairwise/{genome}_filtered.gp",
     }
+    # Pairwise map + filter (only when the pairwise path is enabled). Consensus
+    # uses the *unfiltered* pairwise GP (filter --filter-overlapping-genes drops
+    # many ref PC genes e.g. at collapsed loci).
+    if TRANSMAP_PAIRWISE and "transMap_pairwise" in active_modes:
+        inputs['transmap_pairwise_gp'] = f"{work_dir}/transMap_pairwise/{genome}_span_capped.gp"
+        inputs['transmap_pairwise_filtered'] = f"{work_dir}/transMap_pairwise/{genome}_filtered.gp"
 
     # Map each mode to its specific genePred file path
     gp_path_map = mode_gp_paths(genome, work_dir)
     # Consensus reads unfiltered pairwise after the 5× reference-span cap.
-    gp_path_map['transMap_pairwise'] = f"{work_dir}/transMap_pairwise/{genome}_span_capped.gp"
+    if TRANSMAP_PAIRWISE:
+        gp_path_map['transMap_pairwise'] = f"{work_dir}/transMap_pairwise/{genome}_span_capped.gp"
     gp_list = [gp_path_map[mode] for mode in active_modes]
-    transmap_pairwise_gp = gp_path_map['transMap_pairwise']
-    if transmap_pairwise_gp not in gp_list:
-        gp_list.append(transmap_pairwise_gp)
     inputs['gp_list'] = gp_list
 
     parent_modes = {'augPB', 'strg'}
@@ -4188,7 +4423,10 @@ rule store_psl_metrics_txTM:
         # not the DB mtime. ancient() stops its bumped mtime from falsely marking
         # this rule stale and cascading a consensus rerun.
         db_path=ancient(f"{config['work_dir']}/databases/{{genome}}.db"),
-        ref_gp=f"{config['work_dir']}/reference/{config['ref_genome']}.gp"
+        ref_gp=f"{config['work_dir']}/reference/{config['ref_genome']}.gp",
+        # Store after evaluate_transcripts(txTM), which replaces the
+        # mRNA_txTM_Metrics table; otherwise job order decides what survives.
+        txTM_evaluated=f"{config['work_dir']}/databases/{{genome}}_txTM_evaluation.done",
     output:
         done=touch(f"{config['work_dir']}/databases/{{genome}}_txTM_psl_metrics.done")
     wildcard_constraints:
@@ -4358,7 +4596,7 @@ rule store_psl_metrics_augMP:
         # freshness is tracked by the *_psl_metrics.done markers.
         db_path=ancient(f"{config['work_dir']}/databases/{{genome}}.db"),
         ref_gp=f"{config['work_dir']}/reference/{config['ref_genome']}.gp",
-        prior_pairwise=psl_metrics_prior_for_augMP,
+        prior_upstream=psl_metrics_prior_for_augMP,
         # evaluate_transcripts(augMP) rewrites mRNA_augMP_Metrics (empty: augMP
         # models have no reference transcript to align to). Store after it, or
         # the stored PSL metrics are wiped depending on job order.
@@ -4531,6 +4769,12 @@ rule generate_consensus:
             optional_flags.append("--in-species-rna-support-only")
         if not config.get("consensus_postprocess", True):
             optional_flags.append("--no-consensus-postprocess")
+        if config.get("protein_fasta") or _PROTEIN_DB_CFG:
+            optional_flags.append(f"--seleno-protein-fasta {PROTEIN_FASTA}")
+        optional_flags.append(
+            f"--fragment-copy-max-ratio {rcfg('fragment_copy_max_ratio', 0.5)} "
+            f"--fragment-copy-full-ratio {rcfg('fragment_copy_full_ratio', 0.8)}"
+        )
 
         optional_flags_str = ' '.join(optional_flags) if optional_flags else ""
 

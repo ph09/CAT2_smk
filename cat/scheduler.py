@@ -338,6 +338,13 @@ class Scheduler(ABC):
         return True so the caller keeps polling.
         """
 
+    def job_running(self, job_id: str) -> Optional[bool]:
+        """True if *job_id* has started, False if it is only queued, None if unknown.
+
+        Controllers use this to keep queue time out of their timeouts.
+        """
+        return None
+
     def verify_completed(self, job_id: str) -> JobResult:
         """After a job has drained from the queue, report whether it succeeded.
 
@@ -616,7 +623,21 @@ class SlurmScheduler(Scheduler):
         # forever waiting for a parent row that never appears.
         is_array = bool(num_tasks and num_tasks >= 1)
 
+        # The timeout counts only time while some task runs (or state is unknown):
+        # on a busy cluster an array can queue past timeout_s without starting.
+        max_queue_s = 72 * 3600
+        queued_s = 0.0
+        last_poll = time.time()
         while time.time() - start < timeout_s:
+            now = time.time()
+            if self.job_running(job_id) is False:
+                queued_s += now - last_poll
+                start += now - last_poll
+                if queued_s >= max_queue_s:
+                    logger.error(f"SLURM job {job_id} still queued after {queued_s / 3600:.1f}h; cancelling")
+                    self.cancel(job_id)
+                    return JobResult(ok=False, detail=f"queued over {queued_s / 3600:.1f}h")
+            last_poll = now
             try:
                 proc = subprocess.run(
                     ["sacct", "-j", job_id, "-n", "-o", "JobID,State", "--parsable2"],
@@ -735,6 +756,21 @@ class SlurmScheduler(Scheduler):
                 return True
         self._gone_but_queued.pop(str(job_id), None)
         return False
+
+    def job_running(self, job_id: str) -> Optional[bool]:
+        """False while every task of *job_id* is PENDING; True once any task has
+        started; None if squeue fails or no longer lists the job."""
+        try:
+            res = subprocess.run(
+                ["squeue", "-j", str(job_id), "-h", "-o", "%T"],
+                capture_output=True, text=True,
+            )
+        except FileNotFoundError:
+            return None
+        states = res.stdout.split()
+        if res.returncode != 0 or not states:
+            return None
+        return any(s != "PENDING" for s in states)
 
     @staticmethod
     def _sacct_queued_rows(job_id: str) -> Optional[list[str]]:
